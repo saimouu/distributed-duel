@@ -1,7 +1,12 @@
-# distributed-duel
+# Distributed Duel
 
-hello world
-helloust
+## Project structure
+
+
+## Usage
+
+
+## Architecture
 
 ```mermaid
 flowchart LR
