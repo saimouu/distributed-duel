@@ -1,23 +1,30 @@
 """
-WORK IN PROGRESS. Needs referee connection and rollback mechanism.
+WORK IN PROGRESS. Needs rollback mechanism (prediction).
 
-Run from the project root, one command per machine:
+Run from the project root, one command per machine. The referee has to be running
+first (see referee_main.py); players wait for its START before the game begins.
 
+  machine R (e.g. 192.168.1.30):
+      python -m netcode.referee_main --p0 192.168.1.10:7000 --p1 192.168.1.20:7000
   machine A (e.g. 192.168.1.10):
-      python -m netcode.player_main --pid 0 --opponent 192.168.1.20:7000
+      python -m netcode.player_main --pid 0 --opponent 192.168.1.20:7000 --referee 192.168.1.30:7002
   machine B (e.g. 192.168.1.20):
-      python -m netcode.player_main --pid 1 --opponent 192.168.1.10:7000
+      python -m netcode.player_main --pid 1 --opponent 192.168.1.10:7000 --referee 192.168.1.30:7002
 
-For testing can be also run on the same machine with two different ports:
-      python -m netcode.player_main --pid 0 --port 7000 --opponent 127.0.0.1:7001
-      python -m netcode.player_main --pid 1 --port 7001 --opponent 127.0.0.1:7000
+For testing can be also run on the same machine with different ports (three terminals):
+      python -m netcode.referee_main --p0 127.0.0.1:7000 --p1 127.0.0.1:7001 --port 7002
+      python -m netcode.player_main --pid 0 --port 7000 --opponent 127.0.0.1:7001 --referee 127.0.0.1:7002
+      python -m netcode.player_main --pid 1 --port 7001 --opponent 127.0.0.1:7000 --referee 127.0.0.1:7002
+
+With --debug-keys, F1 silently corrupts this node's game state, so you can watch the referee's
+checksum vote catch it and repair the node (see the referee's terminal).
 """
 
 import argparse
 import socket
 import time
 
-from .net.messages import Heartbeat
+from .net.messages import Heartbeat, Start
 from .net.transport import UdpTransport
 from .nodes.player import PlayerNode
 
@@ -33,7 +40,7 @@ def parse_addr(text):
         raise argparse.ArgumentTypeError("expected HOST:PORT, got %r" % text)
 
 
-class _Prefetched:
+class Prefetched:
     def __init__(self, inner, pending):
         self._inner = inner
         self._pending = pending
@@ -46,17 +53,17 @@ class _Prefetched:
         return msgs + self._inner.poll()
 
 
-def wait_for_peer(transport, pid, peer, still_waiting=lambda: True, interval=0.1):
+def wait_for_start(transport, pid, referee, still_waiting=lambda: True, interval=0.1):
     pending, last_send = [], 0.0
     while still_waiting():
         now = time.time()
         if now - last_send >= interval:
-            transport.send(peer, Heartbeat(pid, 0))
+            transport.send(referee, Heartbeat(pid, 0))
             last_send = now
-        for msg in transport.poll():
-            pending.append(msg)
-            if getattr(msg, "sender", None) == 1 - pid:
-                return pending
+        msgs = transport.poll()
+        pending += [m for m in msgs if not isinstance(m, Start)]
+        if any(isinstance(m, Start) for m in msgs):
+            return pending
         time.sleep(0.01)
     return None
 
@@ -78,6 +85,13 @@ def parse_args():
         help="the other player's address",
     )
     p.add_argument(
+        "--referee",
+        type=parse_addr,
+        required=True,
+        metavar="HOST:PORT",
+        help="the referee's address",
+    )
+    p.add_argument(
         "--port",
         type=int,
         default=None,
@@ -91,7 +105,12 @@ def parse_args():
     p.add_argument(
         "--accept-any",
         action="store_true",
-        help="do not drop packets from addresses other than --opponent",
+        help="do not drop packets from addresses other than --opponent and --referee",
+    )
+    p.add_argument(
+        "--debug-keys",
+        action="store_true",
+        help="F1 corrupts this node's game state (to test the referee's repair)",
     )
     args = p.parse_args()
     if args.port is None:
@@ -108,11 +127,16 @@ def main():
     from game.simulation import GameState
 
     opponent = args.opponent
+    referee = args.referee
     transport = UdpTransport(
-        ("0.0.0.0", args.port), peers=None if args.accept_any else [opponent]
+        ("0.0.0.0", args.port),
+        peers=None if args.accept_any else [opponent, referee],
     )
     name = "p%d" % args.pid
-    print("%s listening on UDP %d, opponent %s:%d" % (name, args.port, *opponent))
+    print(
+        "%s listening on UDP %d, opponent %s:%d, referee %s:%d"
+        % (name, args.port, *opponent, *referee)
+    )
 
     pygame.init()
     screen = pygame.display.set_mode((W, H))
@@ -121,12 +145,16 @@ def main():
     clock = pygame.time.Clock()
     keymap = P2_KEYS if args.arrows else P1_KEYS
 
+    fault_requests = []
+
     def quit_requested():
         for e in pygame.event.get():
             if e.type == pygame.QUIT or (
                 e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE
             ):
                 return True
+            if args.debug_keys and e.type == pygame.KEYDOWN and e.key == pygame.K_F1:
+                fault_requests.append(1)
         return False
 
     idle_state = GameState()
@@ -138,25 +166,33 @@ def main():
             screen,
             font,
             idle_state,
-            ["%s | waiting for opponent %s:%d ..." % (name, *opponent)],
+            ["%s | waiting for referee %s:%d ..." % (name, *referee)],
         )
         pygame.display.flip()
         return True
 
-    pending = wait_for_peer(transport, args.pid, opponent, still_waiting)
+    pending = wait_for_start(transport, args.pid, referee, still_waiting)
     if pending is None:
         transport.close()
         pygame.quit()
         return
-    print("opponent reachable, starting")
+    print("referee says start")
+    fault_requests.clear()
 
-    node = PlayerNode(args.pid, _Prefetched(transport, pending), opponent, GameState())
+    node = PlayerNode(
+        args.pid, Prefetched(transport, pending), opponent, referee, GameState()
+    )
     stalled = 0
+    stop_reported = False
     running = True
     while running:
         if quit_requested():
             running = False
             continue
+        if fault_requests:
+            fault_requests.clear()
+            node.state.fighters[0].hp -= 97
+            print("frame %d: state corrupted by F1" % node.state.frame)
 
         before = node.state.frame
         node.tick(read_keys(pygame.key.get_pressed(), keymap))
@@ -164,12 +200,16 @@ def main():
         stalled = 0 if advanced else stalled + 1
         if advanced and node.state.frame % PRINT_EVERY == 0:
             print("frame %d checksum %08x" % (node.state.frame, node.state.checksum()))
+        if node.stopped and not stop_reported:
+            print("the referee stopped the match")
+            stop_reported = True
 
-        status = (
-            "OK"
-            if stalled < STALL_WARN
-            else "STALLED %d ticks (waiting for opponent)" % stalled
-        )
+        if node.stopped:
+            status = "STOPPED by referee"
+        elif stalled < STALL_WARN:
+            status = "OK"
+        else:
+            status = "STALLED %d ticks (waiting for opponent)" % stalled
         draw(
             screen,
             font,
@@ -178,6 +218,7 @@ def main():
                 "%s | frame %d" % (name, node.state.frame),
                 "checksum %08x" % node.state.checksum(),
                 status,
+                "verified checkpoint %d" % node.verified,
             ],
         )
         pygame.display.flip()

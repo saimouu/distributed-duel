@@ -64,6 +64,7 @@ class StateSnapshot:
 
 @dataclass(frozen=True)
 class StateAck:
+    sender: int
     frame: int
 
 
@@ -105,7 +106,7 @@ _fixed(Heartbeat, 2, "<BI")
 _fixed(Checksum, 3, "<BII")
 _fixed(Verdict, 4, "<IB")
 _fixed(StateRequest, 5, "<I")
-_fixed(StateAck, 7, "<I")
+_fixed(StateAck, 7, "<BI")
 _fixed(Start, 8, "<")
 _fixed(Stop, 9, "<B")
 
