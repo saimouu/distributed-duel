@@ -13,6 +13,7 @@ from dataclasses import dataclass, fields
 
 MAGIC = 0xFB  # arbitary
 MAX_DATAGRAM = 1200  # should be safe payload size
+N_FIGHTERS = 2
 
 
 class WireError(ValueError):
@@ -107,3 +108,64 @@ _fixed(StateRequest, 5, "<I")
 _fixed(StateAck, 7, "<I")
 _fixed(Start, 8, "<")
 _fixed(Stop, 9, "<B")
+
+
+def _enc_input(m):
+    return struct.pack("<BIB", m.sender, m.start, len(m.bits)) + bytes(m.bits)
+
+
+def _dec_input(b):
+    sender, start, n = struct.unpack_from("<BIB", b)
+    if len(b) != 6 + n:
+        raise WireError("input length mismatch")
+    return Input(sender, start, tuple(b[6:]))
+
+
+_register(Input, 1, _enc_input, _dec_input)
+
+
+def _enc_snapshot(m):
+    frame, rng, over, fighters = m.state
+    flat = [frame, rng, over] + [v for f in fighters for v in f]
+    return struct.pack("<IH%di" % len(flat), m.frame, len(flat), *flat)
+
+
+def _dec_snapshot(b):
+    frame, n = struct.unpack_from("<IH", b)
+    if n < 3 or (n - 3) % N_FIGHTERS:
+        raise WireError("bad snapshot length")
+    flat = struct.unpack("<%di" % n, b[6:])
+    per = (n - 3) // N_FIGHTERS
+    fighters = tuple(
+        tuple(flat[3 + k * per : 3 + (k + 1) * per]) for k in range(N_FIGHTERS)
+    )
+    return StateSnapshot(frame, (flat[0], flat[1], flat[2], fighters))
+
+
+_register(StateSnapshot, 6, _enc_snapshot, _dec_snapshot)
+
+
+def encode(msg):
+    entry = _BY_CLASS.get(type(msg))
+    if entry is None:
+        raise ValueError("cannot encode %r" % (msg,))
+    code, enc = entry
+    try:
+        data = bytes((MAGIC, code)) + enc(msg)
+    except struct.error as e:
+        raise ValueError("cannot encode %r: %s" % (msg, e)) from None
+    if len(data) > MAX_DATAGRAM:
+        raise ValueError("message too large for one datagram (%d bytes)" % len(data))
+    return data
+
+
+def decode(data):
+    if len(data) < 2 or data[0] != MAGIC:
+        raise WireError("bad magic or too short")
+    dec = _BY_CODE.get(data[1])
+    if dec is None:
+        raise WireError("unknown message type %d" % data[1])
+    try:
+        return dec(data[2:])
+    except (struct.error, ValueError, IndexError) as e:
+        raise WireError(str(e)) from None
