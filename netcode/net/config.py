@@ -1,0 +1,18 @@
+
+INPUT_DELAY = 3
+REDUNDANCY = 8
+ 
+CHECKSUM_INTERVAL = 30
+HISTORY = 4 * CHECKSUM_INTERVAL
+MAX_REPORTS = 4
+ 
+HEARTBEAT_TIMEOUT = 60
+RECONNECT_WINDOW = 300
+RESEND_AFTER = 20
+ 
+# Verdict.wrong_mask: bit 0 = player 0, bit 1 = player 1, bit 2 = referee.
+REFEREE_BIT = 1 << 2
+ALL_WRONG = 0b111
+ 
+# Stop.reason
+STOP_TIMEOUT = 1
