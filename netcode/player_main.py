@@ -1,9 +1,9 @@
 """
+Script to run a player node.
+
 WORK IN PROGRESS. Needs rollback mechanism (prediction).
 
-Run from the project root, one command per machine. The referee has to be running
-first (see referee_main.py); players wait for its START before the game begins.
-
+For example:
   machine R (e.g. 192.168.1.30):
       python -m netcode.referee_main --p0 192.168.1.10:7000 --p1 192.168.1.20:7000
   machine A (e.g. 192.168.1.10):
@@ -11,13 +11,10 @@ first (see referee_main.py); players wait for its START before the game begins.
   machine B (e.g. 192.168.1.20):
       python -m netcode.player_main --pid 1 --opponent 192.168.1.10:7000 --referee 192.168.1.30:7002
 
-For testing can be also run on the same machine with different ports (three terminals):
-      python -m netcode.referee_main --p0 127.0.0.1:7000 --p1 127.0.0.1:7001 --port 7002
-      python -m netcode.player_main --pid 0 --port 7000 --opponent 127.0.0.1:7001 --referee 127.0.0.1:7002
-      python -m netcode.player_main --pid 1 --port 7001 --opponent 127.0.0.1:7000 --referee 127.0.0.1:7002
-
-With --debug-keys, F1 silently corrupts this node's game state, so you can watch the referee's
-checksum vote catch it and repair the node (see the referee's terminal).
+For testing can be also run on the same machine with different ports:
+    python -m netcode.referee_main --p0 127.0.0.1:7000 --p1 127.0.0.1:7001 --port 7002
+    python -m netcode.player_main --pid 0 --port 7000 --opponent 127.0.0.1:7001 --referee 127.0.0.1:7002
+    python -m netcode.player_main --pid 1 --port 7001 --opponent 127.0.0.1:7000 --referee 127.0.0.1:7002
 """
 
 import argparse
@@ -38,34 +35,6 @@ def parse_addr(text):
         return (socket.gethostbyname(host), int(port))
     except (OSError, ValueError):
         raise argparse.ArgumentTypeError("expected HOST:PORT, got %r" % text)
-
-
-class Prefetched:
-    def __init__(self, inner, pending):
-        self._inner = inner
-        self._pending = pending
-
-    def send(self, dst, msg):
-        self._inner.send(dst, msg)
-
-    def poll(self):
-        msgs, self._pending = self._pending, []
-        return msgs + self._inner.poll()
-
-
-def wait_for_start(transport, pid, referee, still_waiting=lambda: True, interval=0.1):
-    pending, last_send = [], 0.0
-    while still_waiting():
-        now = time.time()
-        if now - last_send >= interval:
-            transport.send(referee, Heartbeat(pid, 0))
-            last_send = now
-        msgs = transport.poll()
-        pending += [m for m in msgs if not isinstance(m, Start)]
-        if any(isinstance(m, Start) for m in msgs):
-            return pending
-        time.sleep(0.01)
-    return None
 
 
 def parse_args():
@@ -128,10 +97,12 @@ def main():
 
     opponent = args.opponent
     referee = args.referee
+
     transport = UdpTransport(
         ("0.0.0.0", args.port),
         peers=None if args.accept_any else [opponent, referee],
     )
+
     name = "p%d" % args.pid
     print(
         "%s listening on UDP %d, opponent %s:%d, referee %s:%d"
@@ -145,71 +116,63 @@ def main():
     clock = pygame.time.Clock()
     keymap = P2_KEYS if args.arrows else P1_KEYS
 
+    node = PlayerNode(args.pid, transport, opponent, referee, GameState())
+
     fault_requests = []
+    last_mode = node.mode
 
     def quit_requested():
-        for e in pygame.event.get():
-            if e.type == pygame.QUIT or (
-                e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT or (
+                event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE
             ):
                 return True
-            if args.debug_keys and e.type == pygame.KEYDOWN and e.key == pygame.K_F1:
-                fault_requests.append(1)
+
+            if (
+                args.debug_keys
+                and event.type == pygame.KEYDOWN
+                and event.key == pygame.K_F1
+            ):
+                fault_requests.append(True)
+
         return False
 
-    idle_state = GameState()
-
-    def still_waiting():
-        if quit_requested():
-            return False
-        draw(
-            screen,
-            font,
-            idle_state,
-            ["%s | waiting for referee %s:%d ..." % (name, *referee)],
-        )
-        pygame.display.flip()
-        return True
-
-    pending = wait_for_start(transport, args.pid, referee, still_waiting)
-    if pending is None:
-        transport.close()
-        pygame.quit()
-        return
-    print("referee says start")
-    fault_requests.clear()
-
-    node = PlayerNode(
-        args.pid, Prefetched(transport, pending), opponent, referee, GameState()
-    )
-    stalled = 0
-    stop_reported = False
     running = True
     while running:
         if quit_requested():
-            running = False
-            continue
-        if fault_requests:
+            break
+
+        if fault_requests and node.mode == "RUNNING":
             fault_requests.clear()
             node.state.fighters[0].hp -= 97
             print("frame %d: state corrupted by F1" % node.state.frame)
 
-        before = node.state.frame
+        previous_frame = node.state.frame
         node.tick(read_keys(pygame.key.get_pressed(), keymap))
-        advanced = node.state.frame != before
-        stalled = 0 if advanced else stalled + 1
+        advanced = node.state.frame != previous_frame
+
+        if node.mode != last_mode:
+            if node.mode == "RUNNING":
+                print("referee started the match")
+            elif node.mode == "STOPPED":
+                print("match stopped")
+            last_mode = node.mode
+
         if advanced and node.state.frame % PRINT_EVERY == 0:
             print("frame %d checksum %08x" % (node.state.frame, node.state.checksum()))
-        if node.stopped and not stop_reported:
-            print("the referee stopped the match")
-            stop_reported = True
 
-        if node.stopped:
-            status = "STOPPED by referee"
-        elif stalled < STALL_WARN:
-            status = "OK"
+        if node.mode == "WAITING":
+            status = "WAITING for referee"
+        elif node.mode == "STOPPED":
+            status = "STOPPED"
         else:
-            status = "STALLED %d ticks (waiting for opponent)" % stalled
+            stalled = 0 if advanced else getattr(node, "stalled_ticks", 0) + 1
+            node.stalled_ticks = stalled
+            if stalled < STALL_WARN:
+                status = "OK"
+            else:
+                status = "STALLED %d ticks" % stalled
+
         draw(
             screen,
             font,

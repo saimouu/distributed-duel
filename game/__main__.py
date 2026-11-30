@@ -1,5 +1,5 @@
 """
-Local hot-seat game, no netcode:   python -m game        (run from the project root)
+Local hot-seat game, no netcode: python -m game
 
   P1: A / D move, W jump, F punch, S guard (hold), G throw
   P2: arrows move/jump, L punch, Down guard (hold), K throw
@@ -8,7 +8,7 @@ Local hot-seat game, no netcode:   python -m game        (run from the project r
 
 import pygame
 
-from .render import H, P1_KEYS, P2_KEYS, W, draw, read_keys
+from .render import P1_KEYS, P2_KEYS, H, W, draw, read_keys
 from .simulation import GameState
 
 

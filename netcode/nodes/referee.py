@@ -1,250 +1,410 @@
-"""
-Referee node runs its own copy of the game from both players inputs, compares checksums every
-CHECK_INTERVAL frames and repairs whichever player is wrong and notices if a player goes silent.
+from game.simulation import GameState, checksum_snapshot
 
-"""
 from ..net.config import (
-    ALL_WRONG, CHECKSUM_INTERVAL, HEARTBEAT_TIMEOUT, HISTORY, INPUT_DELAY,
-    RECONNECT_WINDOW, REFEREE_BIT, RESEND_AFTER, STOP_TIMEOUT,
+    ALL_WRONG,
+    CHECKSUM_INTERVAL,
+    HEARTBEAT_TIMEOUT,
+    HISTORY,
+    INPUT_DELAY,
+    PLAYERS,
+    RECONNECT_WINDOW,
+    REFEREE_SENDER,
+    RESEND_AFTER,
+    STOP_TIMEOUT,
 )
 from ..net.messages import (
-    Checksum, Heartbeat, Input, StateAck, StateRequest, StateSnapshot, Stop, Verdict,
+    Checksum,
+    Heartbeat,
+    Input,
+    Start,
+    StateAck,
+    StateRequest,
+    StateSnapshot,
+    Stop,
+    Verdict,
 )
-from game.simulation import GameState, checksum_snapshot
- 
-PLAYERS = (0, 1)
- 
- 
+
+
 class RefereeNode:
     def __init__(self, transport, players, state=None):
         self.transport = transport
-        self.players = players          # {0: addr, 1: addr}
+        self.players = players
         self.state = state if state is not None else GameState()
-        self.now = 0                    # tick counter, so the node needs no wall clock
- 
+
         self.inputs = {p: {f: 0 for f in range(INPUT_DELAY)} for p in PLAYERS}
- 
-        self.own = {}                   # checkpoint frame -> (checksum, snapshot) from referees own sim
-        self.pending = {}               # checkpoint frame -> {pid: checksum} reported by players
-        self.last_good = (self.state.frame, self.state.snapshot())  # last checkpoint a majority agreed on
-        self.verdicts = {}              # recent checkpoint frame -> wrong_mask (re-sent on request)
-        self.repair = None              # the repair in progress, if any
- 
+
+        self.cur_tick = 0
+        self.own = {}  # referee's own checksums (frame: (checksum, snapshot))
+        self.pending = {}  # players' checksums (frame: (pid: checksum))
+        self.last_good = (
+            self.state.frame,
+            self.state.snapshot(),
+        )  # last checkpoint a majority agreed on
+        self.verdicts = {}
+        self.repair = None  # repair in progress
+
         self.last_seen = {p: 0 for p in PLAYERS}
         self.silent_since = None
         self.stopped = False
         self.events = []
- 
+
+        self.mode = "WAITING"
+        self.started_players = set()
+
     @property
     def paused(self):
         return self.silent_since is not None
- 
+
     def tick(self):
         if self.stopped:
             return
-        self.now += 1
+
+        self.cur_tick += 1
         self._receive()
+
+        if self.mode == "WAITING":
+            self._send_heartbeats()
+            if all(self.last_seen[pid] > 0 for pid in PLAYERS):
+                self.mode = "RUNNING"
+                self.events.append((self.cur_tick, "started"))
+            else:
+                return
+
         self._watchdog()
+
+        if self.stopped:
+            return
+
+        for pid in PLAYERS:
+            if pid not in self.started_players:
+                self._send(pid, Start())
+
         self._advance()
         self._vote()
         self._service_repair()
- 
-    # eceiving
+        self._send_heartbeats()
+
     def _receive(self):
         for msg in self.transport.poll():
             if isinstance(msg, Input):
-                self._on_input(msg)
+                self._handle_input(msg)
             elif isinstance(msg, Checksum):
-                self._on_checksum(msg)
+                self._handle_checksum(msg)
             elif isinstance(msg, Heartbeat):
-                self._seen(msg.sender)
+                self._mark_seen(msg.sender)
             elif isinstance(msg, StateSnapshot):
-                self._on_snapshot(msg)
+                self._handle_state_snapshot(msg)
             elif isinstance(msg, StateAck):
-                self._on_ack(msg)
- 
-    def _seen(self, pid):
+                self._handle_ack(msg)
+
+    def _mark_seen(self, pid):
         if pid not in PLAYERS:
             return False
-        self.last_seen[pid] = self.now
+        self.last_seen[pid] = self.cur_tick
         return True
- 
-    def _on_input(self, msg):
-        if not self._seen(msg.sender):
-            return
-        box = self.inputs[msg.sender]
-        floor = self.last_good[0]
-        for i, bits in enumerate(msg.bits):
-            f = msg.start + i
-            if f >= floor:
-                box.setdefault(f, bits)
- 
-    def _on_checksum(self, msg):
-        if not self._seen(msg.sender):
-            return
-        f = msg.frame
-        if f <= self.last_good[0]:
-            if f in self.verdicts:
-                self._send(msg.sender, Verdict(f, self.verdicts[f]))
-            return
-        self.pending.setdefault(f, {})[msg.sender] = msg.value
- 
-    def _on_snapshot(self, msg):
-        r = self.repair
-        if r is None or r["kind"] != "pull" or msg.frame != r["frame"]:
-            return
-        f = r["frame"]
-        self.state.restore(msg.state)
 
-        for g in [g for g in self.own if g > f]:
-            del self.own[g]
-        self.own[f] = (checksum_snapshot(msg.state), msg.state)
-        r["good"] = msg.state
-        self._finish_repair()
- 
-    def _on_ack(self, msg):
-        r = self.repair
-        if r is None or r["kind"] == "pull" or msg.frame != r["frame"]:
+    def _handle_input(self, msg):
+        if not self._mark_seen(msg.sender):
             return
-        self._seen(msg.sender)
-        r["waiting"].discard(msg.sender)
-        if not r["waiting"]:
+
+        self.started_players.add(msg.sender)
+
+        player_inputs = self.inputs[msg.sender]
+        minimum_accepted_frame = self.last_good[0]
+
+        for i, bits in enumerate(msg.bits):
+            frame = msg.start + i
+            if frame >= minimum_accepted_frame:
+                player_inputs.setdefault(frame, bits)
+
+    def _handle_checksum(self, msg):
+        if not self._mark_seen(msg.sender):
+            return
+        frame = msg.frame
+        if frame <= self.last_good[0]:  # out of date
+            if frame in self.verdicts:
+                self._send(msg.sender, Verdict(frame, self.verdicts[frame]))
+            return
+        self.pending.setdefault(frame, {})[msg.sender] = msg.value
+
+    def _handle_state_snapshot(self, msg):
+        repair = self.repair
+
+        if repair is None:
+            return
+        if repair["kind"] != "pull":
+            return
+
+        requested_frame = repair["frame"]
+
+        if msg.frame != requested_frame:
+            return
+
+        snapshot = msg.state
+        self.state.restore(snapshot)
+
+        for checkpoint_frame in list(self.own):
+            if checkpoint_frame > requested_frame:
+                del self.own[checkpoint_frame]
+
+        self.own[requested_frame] = (checksum_snapshot(snapshot), snapshot)
+
+        repair["good"] = snapshot
+        self._finish_repair()
+
+    def _handle_ack(self, msg):
+        repair = self.repair
+        if repair is None or repair["kind"] == "pull" or msg.frame != repair["frame"]:
+            return
+        self._mark_seen(msg.sender)
+        repair["waiting"].discard(msg.sender)
+        if not repair["waiting"]:
             self._finish_repair()
- 
-    # simulation
+
     def _advance(self):
         if self.repair is not None and self.repair["kind"] == "pull":
             return
-        s = self.state
+
+        state = self.state
         while True:
-            i0 = self.inputs[0].get(s.frame)
-            i1 = self.inputs[1].get(s.frame)
-            if i0 is None or i1 is None:
+            input0 = self.inputs[0].get(state.frame)
+            input1 = self.inputs[1].get(state.frame)
+
+            if input0 is None or input1 is None:
                 break
-            s.step((i0, i1))
-            if s.frame % CHECKSUM_INTERVAL == 0:
-                snap = s.snapshot()
-                self.own[s.frame] = (checksum_snapshot(snap), snap)
- 
-    # voting
+
+            state.step((input0, input1))
+
+            if state.frame % CHECKSUM_INTERVAL == 0:
+                snap = state.snapshot()
+                self.own[state.frame] = (checksum_snapshot(snap), snap)
+
     def _vote(self):
         if self.repair is not None or not self.pending:
             return
-        f = min(self.pending)
-        got = self.pending[f]
-        if len(got) < 2 or f not in self.own:
+
+        frame = min(self.pending)
+        player_reports = self.pending[frame]
+
+        if 0 not in player_reports or 1 not in player_reports:
             return
-        mine, snap = self.own[f]
-        a, b = got[0], got[1]
- 
-        if a == mine and b == mine:
-            self._verdict(f, 0)
-            self.pending.pop(f)
-            self.last_good = (f, snap)
-            self.verdicts[f] = 0
+        if frame not in self.own:
+            return
+
+        referee_checksum, referee_snapshot = self.own[frame]
+        player0_checksum, player1_checksum = player_reports[0], player_reports[1]
+
+        # All three agree; accept
+        if (
+            player0_checksum == referee_checksum
+            and player1_checksum == referee_checksum
+        ):
+            self._verdict(frame, 0)
+            self.pending.pop(frame, None)
+            self.last_good = (frame, referee_snapshot)
+            self.verdicts[frame] = 0
             self._prune()
-        elif a == mine:
-            self._start_push(f, 1 << 1, snap, [1])
-        elif b == mine:
-            self._start_push(f, 1 << 0, snap, [0])
-        elif a == b:
-            self._start_pull(f)
-        else:
-            self._start_rollback(f)
- 
-    def _start_push(self, f, mask, snap, targets):
-        self._verdict(f, mask)
-        self.repair = {"kind": "push", "frame": f, "snap": snap, "good": snap, "mask": mask,
-                       "waiting": set(targets), "drop": tuple(targets), "sent": {}}
-        for pid in targets:
-            self._push(pid)
- 
-    def _start_pull(self, f):
-        self._verdict(f, REFEREE_BIT)
-        self.repair = {"kind": "pull", "frame": f, "good": None, "mask": REFEREE_BIT,
-                       "waiting": {0}, "drop": (), "sent": {}}
-        self._pull(0)
- 
-    def _start_rollback(self, f):
-        self._verdict(f, ALL_WRONG)
-        lf, snap = self.last_good
-        self.state.restore(snap)
-        for g in [g for g in self.own if g > lf]:
-            del self.own[g]
-        self.pending.clear()
-        self.repair = {"kind": "rollback", "frame": lf, "snap": snap, "good": snap,
-                       "mask": ALL_WRONG, "waiting": set(PLAYERS), "drop": PLAYERS, "sent": {}}
-        for pid in PLAYERS:
-            self._push(pid)
- 
+            return
+
+        # The referee agrees with player 0, so correct player 1
+        if player0_checksum == referee_checksum:
+            wrong_player_mask = 1 << 1
+            self._start_push(
+                frame,
+                wrong_player_mask,
+                referee_snapshot,
+                targets=[1],
+            )
+            return
+
+        # The referee agrees with player 1, so correct player 0
+        if player1_checksum == referee_checksum:
+            wrong_player_mask = 1 << 0
+            self._start_push(
+                frame,
+                wrong_player_mask,
+                referee_snapshot,
+                targets=[0],
+            )
+            return
+
+        # The players agree with each other, but not with the referee.
+        # Ask a player for its snapshot so the referee can repair.
+        if player0_checksum == player1_checksum:
+            self._start_pull(frame)
+            return
+
+        # No pair agrees. Roll everyone back to the last known-good checkpoint.
+        self._start_rollback(frame)
+
     def _finish_repair(self):
-        r, self.repair = self.repair, None
-        f = r["frame"]
-        if r["kind"] == "rollback":
+        repair = self.repair
+        self.repair = None
+
+        frame = repair["frame"]
+        repair_kind = repair["kind"]
+
+        if repair_kind == "rollback":
             self.pending.clear()
         else:
-            self.pending.pop(f, None)
-            for got in self.pending.values():
-                for pid in r["drop"]:
-                    got.pop(pid, None)
-            self.last_good = (f, r["good"])
-            self.verdicts[f] = r["mask"]
-        self.events.append((self.now, "repaired", f, r["kind"]))
+            self.pending.pop(frame, None)
+
+            players_to_drop = repair["drop"]
+            for reports_for_frame in self.pending.values():
+                for player_id in players_to_drop:
+                    reports_for_frame.pop(player_id, None)
+
+            self.last_good = (frame, repair["good"])
+            self.verdicts[frame] = repair["mask"]
+
+        self.events.append((self.cur_tick, "repaired", frame, repair_kind))
         self._prune()
- 
+
     def _service_repair(self):
-        r = self.repair
-        if r is None:
+        repair = self.repair
+        if repair is None:
             return
-        for pid in list(r["waiting"]):
-            if self.now - r["sent"][pid] >= RESEND_AFTER:
-                if r["kind"] == "pull":
-                    r["waiting"] = {1 - pid}
-                    self._pull(1 - pid)
-                else:
-                    self._push(pid)
- 
-    def _push(self, pid):
-        r = self.repair
-        self._send(pid, StateSnapshot(r["frame"], r["snap"]))
-        r["sent"][pid] = self.now
- 
-    def _pull(self, pid):
-        r = self.repair
-        self._send(pid, StateRequest(r["frame"]))
-        r["sent"][pid] = self.now
- 
-    # misc
-    def _verdict(self, f, mask):
-        self.events.append((self.now, "verdict", f, mask))
+
+        for player_id in list(repair["waiting"]):
+            last_sent_tick = repair["sent"][player_id]
+            ticks_since_last_send = self.cur_tick - last_sent_tick
+
+            if ticks_since_last_send < RESEND_AFTER:
+                continue
+
+            if repair["kind"] == "pull":
+                # This player did not send the requested snapshot.
+                #  Try the other player instead.
+                other_player = 1 - player_id
+                repair["waiting"] = {other_player}
+                self._pull(other_player)
+            else:
+                # A push or rollback snapshot was not acknowledged.
+                self._push(player_id)
+
+    def _prune(self):
+        last_good_frame = self.last_good[0]
+
+        for player_inputs in self.inputs.values():
+            for frame in [frame for frame in player_inputs if frame < last_good_frame]:
+                del player_inputs[frame]
+        for frame in [frame for frame in self.own if frame < last_good_frame]:
+            del self.own[frame]
+        for frame in [
+            frame for frame in self.verdicts if frame < last_good_frame - HISTORY
+        ]:
+            del self.verdicts[frame]
+
+    def _verdict(self, frame, mask):
+        self.events.append((self.cur_tick, "verdict", frame, mask))
         for pid in PLAYERS:
-            self._send(pid, Verdict(f, mask))
- 
+            self._send(pid, Verdict(frame, mask))
+
+    def _start_push(self, frame, wrong_mask, referee_snapshot, targets):
+        self._verdict(frame, wrong_mask)
+
+        self.repair = {
+            "kind": "push",
+            "frame": frame,
+            "snap": referee_snapshot,
+            "good": referee_snapshot,
+            "mask": wrong_mask,
+            "waiting": set(targets),
+            "drop": tuple(targets),
+            "sent": {},
+        }
+
+        for pid in targets:
+            self._push(pid)
+
+    def _start_pull(self, frame):
+        referee_wrong_mask = 1 << 2
+        self._verdict(frame, referee_wrong_mask)
+
+        self.repair = {
+            "kind": "pull",
+            "frame": frame,
+            "good": None,
+            "mask": referee_wrong_mask,
+            "waiting": {0},  # Request from player 0 first
+            "drop": (),
+            "sent": {},
+        }
+
+        self._pull(0)
+
+    def _start_rollback(self, frame):
+        self._verdict(frame, ALL_WRONG)
+
+        last_good_frame, last_good_snapshot = self.last_good
+        self.state.restore(last_good_snapshot)
+
+        later_checkpoints = [
+            checkpoint_frame
+            for checkpoint_frame in self.own
+            if checkpoint_frame > last_good_frame
+        ]
+        for checkpoint_frame in later_checkpoints:
+            del self.own[checkpoint_frame]
+
+        self.pending.clear()
+
+        self.repair = {
+            "kind": "rollback",
+            "frame": last_good_frame,
+            "snap": last_good_snapshot,
+            "good": last_good_snapshot,
+            "mask": ALL_WRONG,
+            "waiting": set(PLAYERS),
+            "drop": PLAYERS,
+            "sent": {},
+        }
+
+        for pid in PLAYERS:
+            self._push(pid)
+
+    def _push(self, pid):
+        repair = self.repair
+        self._send(pid, StateSnapshot(repair["frame"], repair["snap"]))
+        repair["sent"][pid] = self.cur_tick
+
+    def _pull(self, pid):
+        repair = self.repair
+        self._send(pid, StateRequest(repair["frame"]))
+        repair["sent"][pid] = self.cur_tick
+
     def _send(self, pid, msg):
         self.transport.send(self.players[pid], msg)
- 
-    def _prune(self):
-        floor = self.last_good[0]
-        for box in self.inputs.values():
-            for f in [f for f in box if f < floor]:
-                del box[f]
-        for f in [f for f in self.own if f < floor]:
-            del self.own[f]
-        for f in [f for f in self.verdicts if f < floor - HISTORY]:
-            del self.verdicts[f]
- 
+
     def _watchdog(self):
-        silent = [p for p in PLAYERS if self.now - self.last_seen[p] > HEARTBEAT_TIMEOUT]
+        silent = [
+            player
+            for player in PLAYERS
+            if self.cur_tick - self.last_seen[player] > HEARTBEAT_TIMEOUT
+        ]
         if not silent:
             self.silent_since = None
             return
-        if self.silent_since is None:
-            self.silent_since = self.now
-            self.events.append((self.now, "silent", tuple(silent)))
-        elif self.now - self.silent_since > RECONNECT_WINDOW:
-            for p in PLAYERS:
-                if p not in silent:
-                    self._send(p, Stop(STOP_TIMEOUT))
-            self.events.append((self.now, "stopped", tuple(silent)))
+
+        for pid in PLAYERS:
+            if pid not in silent:
+                self._send(pid, Stop(STOP_TIMEOUT))
+
+        # TODO: check if we can reconnect
+        self.events.append((self.cur_tick, "stopped", tuple(silent)))
+        self.stopped = True
+
+        # if self.silent_since is None:
+        #     self.silent_since = self.cur_tick
+        #     self.events.append((self.cur_tick, "silent", tuple(silent)))
+        # elif self.cur_tick - self.silent_since > RECONNECT_WINDOW:
+        #     for p in PLAYERS:
+        #         if p not in silent:
+        #             self._send(p, Stop(STOP_TIMEOUT))
+        #     self.events.append((self.cur_tick, "stopped", tuple(silent)))
             self.stopped = True
- 
+
+    def _send_heartbeats(self):
+        heartbeat = Heartbeat(REFEREE_SENDER, self.state.frame)
+        for pid in PLAYERS:
+            self._send(pid, heartbeat)
