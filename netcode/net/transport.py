@@ -1,3 +1,7 @@
+import socket
+
+from .messages import WireError, decode, encode
+
 
 class LocalTransport:
     """One node's mailbox in a LocalNetwork."""
@@ -40,3 +44,45 @@ class LocalNetwork:
             box = self._boxes.get(dst)
             if box is not None:
                 box._inbox.append(msg)
+
+
+class UdpTransport:
+    MAX_PER_POLL = 1000
+
+    def __init__(self, bind_addr, peers=None):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(bind_addr)
+        self.sock.setblocking(False)
+        self.addr = self.sock.getsockname()
+        self.peers = None if peers is None else set(peers)
+
+    def set_peers(self, peers):
+        self.peers = None if peers is None else set(peers)
+
+    def send(self, dst, msg):
+        try:
+            self.sock.sendto(encode(msg), dst)
+        except OSError:
+            pass
+
+    def poll(self):
+        msgs = []
+        for _ in range(self.MAX_PER_POLL):
+            try:
+                data, src = self.sock.recvfrom(2048)
+            except BlockingIOError:
+                break
+            except ConnectionResetError:
+                continue
+            except OSError:
+                break
+            if self.peers is not None and src not in self.peers:
+                continue
+            try:
+                msgs.append(decode(data))
+            except WireError:
+                continue
+        return msgs
+
+    def close(self):
+        self.sock.close()
