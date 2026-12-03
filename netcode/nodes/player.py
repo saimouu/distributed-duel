@@ -49,6 +49,8 @@ class PlayerNode:
 
         self.mode = "WAITING"
 
+        self.rollback_snaps = {}
+
     def tick(self, local_input):
         if self.stopped:
             return
@@ -125,10 +127,29 @@ class PlayerNode:
             if isinstance(msg, Input):
                 if msg.sender == self.pid:
                     continue
+
+                rollback_from = None
+                oldest = max(0, self.state.frame - HISTORY)
+
                 for offset, bits in enumerate(msg.bits):
                     frame = msg.start + offset
-                    if frame >= self.state.frame:
-                        self.remote.setdefault(frame, bits)
+                    if frame < oldest:
+                        continue
+
+                    # Store the real input, replacing any prediction.
+                    self.remote[frame] = bits
+
+                    if frame < self.state.frame:
+                        used = self.applied.get(frame)
+                        if used is not None and used[1 - self.pid] != bits:
+                            rollback_from = (
+                                frame
+                                if rollback_from is None
+                                else min(rollback_from, frame)
+                            )
+
+                if rollback_from is not None:
+                    self._rollback(rollback_from)
             elif isinstance(msg, Heartbeat):
                 if msg.sender == REFEREE_SENDER:
                     self.last_referee_heartbeat = self.tick_count
@@ -160,28 +181,24 @@ class PlayerNode:
 
     def _advance(self):
         frame = self.state.frame
-
-        if frame not in self.local or frame not in self.remote:
+        if frame not in self.local:
             return
 
+        opponent_input = self.remote.get(frame)
+        if opponent_input is None:
+            opponent_input = self._predict_remote(frame)
+
         my_input = self.local[frame]
-        opponent_input = self.remote[frame]
-
-        if self.pid == 0:
-            inputs = (my_input, opponent_input)
-        else:
-            inputs = (opponent_input, my_input)
-
+        inputs = (
+            (my_input, opponent_input) if self.pid == 0 else (opponent_input, my_input)
+        )
         self._step(inputs)
 
-        self.local.pop(frame - REDUNDANCY, None)
-        self.remote.pop(frame, None)
-        self._prune()
-
     def _step(self, inputs):
-        frame_being_stepped = self.state.frame
-        self.applied[frame_being_stepped] = inputs
+        frame = self.state.frame
 
+        self.rollback_snaps[frame] = self.state.snapshot()
+        self.applied[frame] = inputs
         self.state.step(inputs)
 
         checkpoint_frame = self.state.frame
@@ -194,31 +211,79 @@ class PlayerNode:
         old_head_frame = self.state.frame
         self.state.restore(snapshot)
 
-        for history in (self.snaps, self.sums):
-            later_frames = [
-                saved_frame for saved_frame in history if saved_frame >= frame
-            ]
-            for saved_frame in later_frames:
-                del history[saved_frame]
+        for history in (
+            self.applied,
+            self.rollback_snaps,
+            self.snaps,
+            self.sums,
+        ):
+            for saved_frame in list(history):
+                if saved_frame >= frame:
+                    del history[saved_frame]
 
         if frame > 0 and frame % CHECKSUM_INTERVAL == 0:
             self.snaps[frame] = snapshot
             self.sums[frame] = checksum_snapshot(snapshot)
 
         while self.state.frame < old_head_frame:
-            inputs = self.applied.get(self.state.frame)
-            if inputs is None:
+            if self.state.frame not in self.local:
                 break
-            self._step(inputs)
+            self._advance()
 
         self._prune()
+
+    def _predict_remote(self, frame):
+        # Continue the opponent's most recent input
+        previous = self.applied.get(frame - 1)
+        if previous is not None:
+            return previous[1 - self.pid]
+
+        # fallback
+        earlier = [f for f in self.remote if f < frame]
+        if earlier:
+            return self.remote[max(earlier)]
+        return 0
+
+    def _rollback(self, frame):
+        snapshot = self.rollback_snaps.get(frame)
+        if snapshot is None:
+            return
+
+        old_head = self.state.frame
+        self.state.restore(snapshot)
+
+        # Invalidate results from the corrected frame onward
+        for history in (
+            self.applied,
+            self.rollback_snaps,
+            self.snaps,
+            self.sums,
+        ):
+            for saved_frame in list(history):
+                if saved_frame >= frame:
+                    del history[saved_frame]
+
+        # Replay using real inputs
+        while self.state.frame < old_head:
+            current = self.state.frame
+            if current not in self.local:
+                break
+            self._advance()
 
     def _prune(self):
         oldest_frame_to_keep = max(
             self.verified,
             self.state.frame - HISTORY,
         )
-        for history in (self.applied, self.snaps, self.sums):
-            old_frames = [frame for frame in history if frame < oldest_frame_to_keep]
-            for frame in old_frames:
-                del history[frame]
+
+        for history in (
+            self.local,
+            self.remote,
+            self.applied,
+            self.rollback_snaps,
+            self.snaps,
+            self.sums,
+        ):
+            for frame in list(history):
+                if frame < oldest_frame_to_keep:
+                    del history[frame]
