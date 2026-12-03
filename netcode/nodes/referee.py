@@ -402,7 +402,7 @@ class RefereeNode:
         #         if p not in silent:
         #             self._send(p, Stop(STOP_TIMEOUT))
         #     self.events.append((self.cur_tick, "stopped", tuple(silent)))
-            self.stopped = True
+        self.stopped = True
 
     def _send_heartbeats(self):
         heartbeat = Heartbeat(REFEREE_SENDER, self.state.frame)
