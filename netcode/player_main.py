@@ -1,10 +1,8 @@
 """
 Script to run a player node.
 
-WORK IN PROGRESS. Needs rollback mechanism (prediction).
-
 Only the referee's address is needed. The referee assigns the player ids in
-join order (first = 0, left fighter) and tells the players where each other are.
+join order and tells the players where each other are.
 
 For example:
   machine R (e.g. 192.168.1.30):
@@ -15,10 +13,6 @@ For example:
 For testing can be also run on the same machine:
     python -m netcode.referee_main --port 7002
     python -m netcode.player_main --referee 127.0.0.1:7002   (in two terminals)
-
-Note: the referee passes on the address it sees. If the players are on different
-machines, a player on the referee's own machine must use the referee's network
-address, not 127.0.0.1.
 """
 
 import argparse

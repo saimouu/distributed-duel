@@ -26,9 +26,9 @@ class Join:
     """Player -> referee. Sent until the match starts."""
 
 
+# Same idea as MATCH_ASSIGN in the design plan, just done by the referee
 @dataclass(frozen=True)
 class Peer:
-
     pid: int
     host: str  # IPv4 address
     port: int
