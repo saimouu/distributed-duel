@@ -1,9 +1,11 @@
 """
 Script to run a headless referee node.
+
+The referee needs no player addresses; it waits for the players to join:
+    python -m netcode.referee_main --port 7002
 """
 
 import argparse
-import socket
 import time
 
 from game.simulation import GameState
@@ -16,40 +18,13 @@ TICK = 1 / 60
 PRINT_OK_EVERY = 120
 
 
-def parse_addr(text):
-    host, _, port = text.rpartition(":")
-    try:
-        return (socket.gethostbyname(host), int(port))
-    except (OSError, ValueError):
-        raise argparse.ArgumentTypeError("expected HOST:PORT, got %r" % text)
-
-
 def parse_args():
     parser = argparse.ArgumentParser(description="Run the referee node.")
-    parser.add_argument(
-        "--p0",
-        type=parse_addr,
-        required=True,
-        metavar="HOST:PORT",
-        help="player 0's address",
-    )
-    parser.add_argument(
-        "--p1",
-        type=parse_addr,
-        required=True,
-        metavar="HOST:PORT",
-        help="player 1's address",
-    )
     parser.add_argument(
         "--port",
         type=int,
         default=7002,
         help="local UDP port (default 7002)",
-    )
-    parser.add_argument(
-        "--accept-any",
-        action="store_true",
-        help="accept packets from any address",
     )
     return parser.parse_args()
 
@@ -57,6 +32,13 @@ def parse_args():
 def describe(event):
     """Format a referee-node event for the terminal."""
     _, kind, *details = event
+
+    if kind == "joined":
+        pid, addr = details
+        return "player %d joined from %s:%d" % (pid, *addr)
+
+    if kind == "left":
+        return "player %d left before the match started" % details[0]
 
     if kind == "started":
         return "both players connected; match started"
@@ -106,21 +88,13 @@ def describe(event):
 
 def main():
     args = parse_args()
-    players = {0: args.p0, 1: args.p1}
 
-    transport = UdpTransport(
-        ("0.0.0.0", args.port),
-        peers=None if args.accept_any else [args.p0, args.p1],
-    )
+    transport = UdpTransport(("0.0.0.0", args.port))
 
-    print(
-        "referee listening on UDP %d, p0 %s:%d, p1 %s:%d"
-        % (args.port, *args.p0, *args.p1)
-    )
+    print("referee listening on UDP %d, waiting for players" % args.port)
 
     try:
-        # The node handles waiting for players and sending Start.
-        referee = RefereeNode(transport, players, GameState())
+        referee = RefereeNode(transport, GameState())
         shown_events = 0
         next_tick = time.time()
 
@@ -139,7 +113,6 @@ def main():
             if sleep_time > 0:
                 time.sleep(sleep_time)
             else:
-                # Do not try to catch up with a long burst of rapid ticks.
                 next_tick = time.time()
 
     except KeyboardInterrupt:

@@ -3,25 +3,28 @@ Script to run a player node.
 
 WORK IN PROGRESS. Needs rollback mechanism (prediction).
 
+Only the referee's address is needed. The referee assigns the player ids in
+join order (first = 0, left fighter) and tells the players where each other are.
+
 For example:
   machine R (e.g. 192.168.1.30):
-      python -m netcode.referee_main --p0 192.168.1.10:7000 --p1 192.168.1.20:7000
-  machine A (e.g. 192.168.1.10):
-      python -m netcode.player_main --pid 0 --opponent 192.168.1.20:7000 --referee 192.168.1.30:7002
-  machine B (e.g. 192.168.1.20):
-      python -m netcode.player_main --pid 1 --opponent 192.168.1.10:7000 --referee 192.168.1.30:7002
+      python -m netcode.referee_main
+  machines A and B:
+      python -m netcode.player_main --referee 192.168.1.30:7002
 
-For testing can be also run on the same machine with different ports:
-    python -m netcode.referee_main --p0 127.0.0.1:7000 --p1 127.0.0.1:7001 --port 7002
-    python -m netcode.player_main --pid 0 --port 7000 --opponent 127.0.0.1:7001 --referee 127.0.0.1:7002
-    python -m netcode.player_main --pid 1 --port 7001 --opponent 127.0.0.1:7000 --referee 127.0.0.1:7002
+For testing can be also run on the same machine:
+    python -m netcode.referee_main --port 7002
+    python -m netcode.player_main --referee 127.0.0.1:7002   (in two terminals)
+
+Note: the referee passes on the address it sees. If the players are on different
+machines, a player on the referee's own machine must use the referee's network
+address, not 127.0.0.1.
 """
 
 import argparse
 import socket
 import time
 
-from .net.messages import Heartbeat, Start
 from .net.transport import UdpTransport
 from .nodes.player import PlayerNode
 
@@ -40,20 +43,6 @@ def parse_addr(text):
 def parse_args():
     p = argparse.ArgumentParser(description="Run one player node.")
     p.add_argument(
-        "--pid",
-        type=int,
-        choices=(0, 1),
-        required=True,
-        help="which fighter this node controls (0 = left, 1 = right)",
-    )
-    p.add_argument(
-        "--opponent",
-        type=parse_addr,
-        required=True,
-        metavar="HOST:PORT",
-        help="the other player's address",
-    )
-    p.add_argument(
         "--referee",
         type=parse_addr,
         required=True,
@@ -63,8 +52,8 @@ def parse_args():
     p.add_argument(
         "--port",
         type=int,
-        default=None,
-        help="local UDP port to listen on (default 7000 + pid)",
+        default=0,
+        help="local UDP port to listen on (default: any free port)",
     )
     p.add_argument(
         "--arrows",
@@ -74,17 +63,14 @@ def parse_args():
     p.add_argument(
         "--accept-any",
         action="store_true",
-        help="do not drop packets from addresses other than --opponent and --referee",
+        help="do not drop packets from addresses other than the referee and opponent",
     )
     p.add_argument(
         "--debug-keys",
         action="store_true",
         help="F1 corrupts this node's game state (to test the referee's repair)",
     )
-    args = p.parse_args()
-    if args.port is None:
-        args.port = 7000 + args.pid
-    return args
+    return p.parse_args()
 
 
 def main():
@@ -95,19 +81,15 @@ def main():
     from game.render import P1_KEYS, P2_KEYS, H, W, draw, read_keys
     from game.simulation import GameState
 
-    opponent = args.opponent
     referee = args.referee
 
     transport = UdpTransport(
         ("0.0.0.0", args.port),
-        peers=None if args.accept_any else [opponent, referee],
+        peers=None if args.accept_any else [referee],
     )
 
-    name = "p%d" % args.pid
-    print(
-        "%s listening on UDP %d, opponent %s:%d, referee %s:%d"
-        % (name, args.port, *opponent, *referee)
-    )
+    name = "player"
+    print("listening on UDP %d, referee %s:%d" % (transport.addr[1], *referee))
 
     pygame.init()
     screen = pygame.display.set_mode((W, H))
@@ -116,10 +98,11 @@ def main():
     clock = pygame.time.Clock()
     keymap = P2_KEYS if args.arrows else P1_KEYS
 
-    node = PlayerNode(args.pid, transport, opponent, referee, GameState())
+    node = PlayerNode(transport, referee, GameState())
 
     fault_requests = []
     last_mode = node.mode
+    last_opponent = node.opponent
 
     def quit_requested():
         for event in pygame.event.get():
@@ -151,6 +134,12 @@ def main():
         node.tick(read_keys(pygame.key.get_pressed(), keymap))
         advanced = node.state.frame != previous_frame
 
+        if node.opponent != last_opponent:
+            name = "p%d" % node.pid
+            pygame.display.set_caption("netcode - %s" % name)
+            print("assigned %s, opponent at %s:%d" % (name, *node.opponent))
+            last_opponent = node.opponent
+
         if node.mode != last_mode:
             if node.mode == "RUNNING":
                 print("referee started the match")
@@ -162,7 +151,12 @@ def main():
             print("frame %d checksum %08x" % (node.state.frame, node.state.checksum()))
 
         if node.mode == "WAITING":
-            status = "WAITING for referee"
+            if node.opponent is None:
+                status = "WAITING for referee / opponent to join"
+            elif not node.opponent_reached:
+                status = "CONNECTING to opponent"
+            else:
+                status = "WAITING for start"
         elif node.mode == "STOPPED":
             status = "STOPPED"
         else:

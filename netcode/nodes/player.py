@@ -14,6 +14,8 @@ from ..net.messages import (
     Checksum,
     Heartbeat,
     Input,
+    Join,
+    Peer,
     Start,
     StateAck,
     StateRequest,
@@ -24,11 +26,12 @@ from ..net.messages import (
 
 
 class PlayerNode:
-    def __init__(self, pid, transport, opponent, referee, state):
-        self.pid = pid
+    def __init__(self, transport, referee, state):
+        self.pid = None  # assigned by the referee
         self.transport = transport
-        self.opponent = opponent
         self.referee = referee
+        self.opponent = None  # address, received from the referee
+        self.opponent_reached = False  # have we heard from the opponent directly?
         self.state = state if state is not None else GameState()
         self.stopped = False
 
@@ -57,15 +60,12 @@ class PlayerNode:
 
         self.tick_count += 1
 
-        self.transport.send(
-            self.referee,
-            Heartbeat(self.pid, self.state.frame),
-        )
-
         self._receive()
 
         if self.stopped:
             return
+
+        self._send_presence()
 
         if self.mode != "RUNNING":
             return
@@ -82,12 +82,25 @@ class PlayerNode:
         self._send()
         self._advance()
 
-    # Takes current tick's input and schedules it according to INPUT_DELAY
+    def _send_presence(self):
+        if self.mode == "WAITING":
+            self.transport.send(self.referee, Join())
+
+        if self.opponent is None:
+            return
+
+        heartbeat = Heartbeat(self.pid, self.state.frame)
+
+        if self.mode == "WAITING":
+            self.transport.send(self.opponent, heartbeat)
+
+        if self.opponent_reached:
+            self.transport.send(self.referee, heartbeat)
+
     def _sample(self, local_input):
         frame = self.state.frame + INPUT_DELAY
         self.local.setdefault(frame, local_input)
 
-    # Sends latest inputs to the opponent and the referee, plus unverified checksums
     def _send(self):
         if not self.local:
             return
@@ -123,8 +136,22 @@ class PlayerNode:
             self.transport.send(self.referee, checksum_message)
 
     def _receive(self):
-        for msg in self.transport.poll():
-            if isinstance(msg, Input):
+        for src, msg in self.transport.poll_from():
+            if src == self.opponent and isinstance(msg, (Heartbeat, Input)):
+                self.opponent_reached = True
+
+            if isinstance(msg, Peer):
+                address = (msg.host, msg.port)
+                if (
+                    src == self.referee
+                    and self.mode == "WAITING"
+                    and address != self.opponent
+                ):
+                    self.pid = msg.pid
+                    self.opponent = address
+                    self.opponent_reached = False
+                    self.transport.add_peer(address)
+            elif isinstance(msg, Input):
                 if msg.sender == self.pid:
                     continue
 
@@ -154,11 +181,10 @@ class PlayerNode:
                 if msg.sender == REFEREE_SENDER:
                     self.last_referee_heartbeat = self.tick_count
             elif isinstance(msg, Start):
-                if self.mode == "WAITING":
+                if self.mode == "WAITING" and self.opponent_reached:
                     self.mode = "RUNNING"
                     self.last_referee_heartbeat = self.tick_count
             elif isinstance(msg, Verdict):
-                # ALL_WRONG means the referee is rolling everyone back
                 if msg.wrong_mask != ALL_WRONG:
                     self.verified = max(self.verified, msg.frame)
                     self._prune()

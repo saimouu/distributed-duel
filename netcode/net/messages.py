@@ -8,6 +8,7 @@ Magic byte used to quickly filter out possible malformed or stray traffic, thoug
 The integers are little-endian.
 """
 
+import socket
 import struct
 from dataclasses import dataclass, fields
 
@@ -18,6 +19,19 @@ N_FIGHTERS = 2
 
 class WireError(ValueError):
     """A packet could not be decoded."""
+
+
+@dataclass(frozen=True)
+class Join:
+    """Player -> referee. Sent until the match starts."""
+
+
+@dataclass(frozen=True)
+class Peer:
+
+    pid: int
+    host: str  # IPv4 address
+    port: int
 
 
 @dataclass(frozen=True)
@@ -109,6 +123,26 @@ _fixed(StateRequest, 5, "<I")
 _fixed(StateAck, 7, "<BI")
 _fixed(Start, 8, "<")
 _fixed(Stop, 9, "<B")
+_fixed(Join, 10, "<")
+
+
+_PEER = struct.Struct("<B4sH")
+
+
+def _enc_peer(m):
+    try:
+        packed_host = socket.inet_aton(m.host)
+    except OSError as e:
+        raise ValueError("bad IPv4 address %r: %s" % (m.host, e)) from None
+    return _PEER.pack(m.pid, packed_host, m.port)
+
+
+def _dec_peer(b):
+    pid, packed_host, port = _PEER.unpack(b)
+    return Peer(pid, socket.inet_ntoa(packed_host), port)
+
+
+_register(Peer, 11, _enc_peer, _dec_peer)
 
 
 def _enc_input(m):

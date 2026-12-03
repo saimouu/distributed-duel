@@ -16,6 +16,8 @@ from ..net.messages import (
     Checksum,
     Heartbeat,
     Input,
+    Join,
+    Peer,
     Start,
     StateAck,
     StateRequest,
@@ -26,9 +28,10 @@ from ..net.messages import (
 
 
 class RefereeNode:
-    def __init__(self, transport, players, state=None):
+    def __init__(self, transport, state=None):
         self.transport = transport
-        self.players = players
+        self.players = {}  # pid -> address, filled in as players join
+        self.last_heard = {}  # pid -> tick of the latest packet, used while waiting
         self.state = state if state is not None else GameState()
 
         self.inputs = {p: {f: 0 for f in range(INPUT_DELAY)} for p in PLAYERS}
@@ -63,6 +66,7 @@ class RefereeNode:
         self._receive()
 
         if self.mode == "WAITING":
+            self._drop_missing()
             self._send_heartbeats()
             if all(self.last_seen[pid] > 0 for pid in PLAYERS):
                 self.mode = "RUNNING"
@@ -85,7 +89,16 @@ class RefereeNode:
         self._send_heartbeats()
 
     def _receive(self):
-        for msg in self.transport.poll():
+        for src, msg in self.transport.poll_from():
+            if isinstance(msg, Join):
+                self._handle_join(src)
+                continue
+
+            pid = self._pid_of(src)
+            if pid is None or getattr(msg, "sender", pid) != pid:
+                continue
+            self.last_heard[pid] = self.cur_tick
+
             if isinstance(msg, Input):
                 self._handle_input(msg)
             elif isinstance(msg, Checksum):
@@ -96,6 +109,35 @@ class RefereeNode:
                 self._handle_state_snapshot(msg)
             elif isinstance(msg, StateAck):
                 self._handle_ack(msg)
+
+    def _pid_of(self, addr):
+        for pid, player_addr in self.players.items():
+            if player_addr == addr:
+                return pid
+        return None
+
+    def _handle_join(self, src):
+        pid = self._pid_of(src)
+
+        if pid is None:
+            free = [p for p in PLAYERS if p not in self.players]
+            if not free:
+                return  # the match is full
+            pid = free[0]
+            self.players[pid] = src
+            self.events.append((self.cur_tick, "joined", pid, src))
+
+        self.last_heard[pid] = self.cur_tick
+
+        if len(self.players) == len(PLAYERS):
+            self._send(pid, Peer(pid, *self.players[1 - pid]))
+
+    def _drop_missing(self):
+        for pid in list(self.players):
+            if self.cur_tick - self.last_heard[pid] > HEARTBEAT_TIMEOUT:
+                del self.players[pid]
+                self.last_seen = {p: 0 for p in PLAYERS}
+                self.events.append((self.cur_tick, "left", pid))
 
     def _mark_seen(self, pid):
         if pid not in PLAYERS:
@@ -374,7 +416,9 @@ class RefereeNode:
         repair["sent"][pid] = self.cur_tick
 
     def _send(self, pid, msg):
-        self.transport.send(self.players[pid], msg)
+        addr = self.players.get(pid)
+        if addr is not None:  # not joined yet
+            self.transport.send(addr, msg)
 
     def _watchdog(self):
         silent = [

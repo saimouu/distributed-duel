@@ -13,12 +13,19 @@ class LocalTransport:
         self._inbox = []
 
     def send(self, dst, msg):
-        self._net._send(dst, msg)
+        self._net._send(self.addr, dst, msg)
+
+    def add_peer(self, addr):
+        """No address filtering in the simulated network."""
+
+    def poll_from(self):
+        """Return (and clear) all arrived messages as (sender address, message)."""
+        msgs, self._inbox = self._inbox, []
+        return msgs
 
     def poll(self):
         """Return (and clear) all messages that have arrived."""
-        msgs, self._inbox = self._inbox, []
-        return msgs
+        return [msg for _, msg in self.poll_from()]
 
 
 class LocalNetwork:
@@ -44,21 +51,21 @@ class LocalNetwork:
         self._boxes[addr] = t
         return t
 
-    def _send(self, dst, msg):
+    def _send(self, src, dst, msg):
         if self._loss and self._rng.random() < self._loss:
             return
         if self._wire:
             msg = decode(encode(msg))
-        self._in_flight.append((self._now + self._latency, dst, msg))
+        self._in_flight.append((self._now + self._latency, src, dst, msg))
 
     def tick(self):
         self._now += 1
         due = [m for m in self._in_flight if m[0] <= self._now]
         self._in_flight = [m for m in self._in_flight if m[0] > self._now]
-        for _, dst, msg in due:
+        for _, src, dst, msg in due:
             box = self._boxes.get(dst)
             if box is not None:
-                box._inbox.append(msg)
+                box._inbox.append((src, msg))
 
 
 class UdpTransport:
@@ -74,13 +81,17 @@ class UdpTransport:
     def set_peers(self, peers):
         self.peers = None if peers is None else set(peers)
 
+    def add_peer(self, addr):
+        if self.peers is not None:
+            self.peers.add(addr)
+
     def send(self, dst, msg):
         try:
             self.sock.sendto(encode(msg), dst)
         except OSError:
             pass
 
-    def poll(self):
+    def poll_from(self):
         msgs = []
         for _ in range(self.MAX_PER_POLL):
             try:
@@ -94,10 +105,13 @@ class UdpTransport:
             if self.peers is not None and src not in self.peers:
                 continue
             try:
-                msgs.append(decode(data))
+                msgs.append((src, decode(data)))
             except WireError:
                 continue
         return msgs
+
+    def poll(self):
+        return [msg for _, msg in self.poll_from()]
 
     def close(self):
         self.sock.close()
