@@ -83,6 +83,31 @@ class StateAck:
 
 
 @dataclass(frozen=True)
+class SpectatorJoin:
+    """Spectator -> referee. Sent until the first SpectatorFrame arrives."""
+
+
+@dataclass(frozen=True)
+class SpectatorFrame:
+    """Referee -> spectator. The checkpoint state (frame + snapshot) to start watching from."""
+
+    frame: int
+    state: tuple
+
+
+@dataclass(frozen=True)
+class SpectatorFeed:
+    """
+    Referee -> spectator. Confirmed inputs of both players:
+    p0[i] / p1[i] belong to frame `start + i`.
+    """
+
+    start: int
+    p0: tuple
+    p1: tuple
+
+
+@dataclass(frozen=True)
 class Start:
     """Start the game."""
 
@@ -124,6 +149,7 @@ _fixed(StateAck, 7, "<BI")
 _fixed(Start, 8, "<")
 _fixed(Stop, 9, "<B")
 _fixed(Join, 10, "<")
+_fixed(SpectatorJoin, 12, "<")
 
 
 _PEER = struct.Struct("<B4sH")
@@ -178,6 +204,28 @@ def _dec_snapshot(b):
 
 
 _register(StateSnapshot, 6, _enc_snapshot, _dec_snapshot)
+
+
+def _dec_spectator_frame(b):
+    snap = _dec_snapshot(b)  # same wire format as StateSnapshot
+    return SpectatorFrame(snap.frame, snap.state)
+
+
+_register(SpectatorFrame, 13, _enc_snapshot, _dec_spectator_frame)
+
+
+def _enc_feed(m):
+    return struct.pack("<IB", m.start, len(m.p0)) + bytes(m.p0) + bytes(m.p1)
+
+
+def _dec_feed(b):
+    start, n = struct.unpack_from("<IB", b)
+    if len(b) != 5 + 2 * n:
+        raise WireError("feed length mismatch")
+    return SpectatorFeed(start, tuple(b[5 : 5 + n]), tuple(b[5 + n :]))
+
+
+_register(SpectatorFeed, 14, _enc_feed, _dec_feed)
 
 
 def encode(msg):

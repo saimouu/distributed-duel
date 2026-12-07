@@ -6,10 +6,14 @@ from ..net.config import (
     HEARTBEAT_TIMEOUT,
     HISTORY,
     INPUT_DELAY,
+    MAX_SPECTATORS,
     PLAYERS,
     RECONNECT_WINDOW,
     REFEREE_SENDER,
     RESEND_AFTER,
+    SPECTATOR_BATCH,
+    SPECTATOR_HISTORY,
+    SPECTATOR_SENDER,
     STOP_TIMEOUT,
 )
 from ..net.messages import (
@@ -18,6 +22,9 @@ from ..net.messages import (
     Input,
     Join,
     Peer,
+    SpectatorFeed,
+    SpectatorFrame,
+    SpectatorJoin,
     Start,
     StateAck,
     StateRequest,
@@ -54,6 +61,8 @@ class RefereeNode:
         self.mode = "WAITING"
         self.started_players = set()
 
+        self.spectators = {}
+
     @property
     def paused(self):
         return self.silent_since is not None
@@ -87,9 +96,18 @@ class RefereeNode:
         self._vote()
         self._service_repair()
         self._send_heartbeats()
+        self._send_spectators()
 
     def _receive(self):
         for src, msg in self.transport.poll_from():
+            if isinstance(msg, SpectatorJoin):
+                self._handle_spectator_join(src)
+                continue
+            if src in self.spectators:
+                if isinstance(msg, Heartbeat) and msg.sender == SPECTATOR_SENDER:
+                    self._handle_spectator_heartbeat(src, msg)
+                continue
+
             if isinstance(msg, Join):
                 self._handle_join(src)
                 continue
@@ -110,6 +128,58 @@ class RefereeNode:
             elif isinstance(msg, StateAck):
                 self._handle_ack(msg)
 
+    def _handle_spectator_join(self, src):
+        if self._pid_of(src) is not None:
+            return
+
+        spec = self.spectators.get(src)
+        if spec is None:
+            if len(self.spectators) >= MAX_SPECTATORS:
+                return
+            spec = self.spectators[src] = {"next": 0, "snap": None}
+            self.events.append((self.cur_tick, "spectator_joined", src))
+
+        spec["heard"] = self.cur_tick
+        spec["need_snap"] = True
+
+    def _handle_spectator_heartbeat(self, src, msg):
+        spec = self.spectators[src]
+        spec["heard"] = self.cur_tick
+        spec["next"] = msg.frame
+        spec["need_snap"] = False
+
+    def _send_spectators(self):
+        good_frame, good_snapshot = self.last_good
+
+        for addr, spec in list(self.spectators.items()):
+            if self.cur_tick - spec["heard"] > HEARTBEAT_TIMEOUT:
+                del self.spectators[addr]
+                self.events.append((self.cur_tick, "spectator_left", addr))
+                continue
+
+            self.transport.send(addr, Heartbeat(REFEREE_SENDER, self.state.frame))
+
+            if spec["need_snap"] or spec["next"] < good_frame - SPECTATOR_HISTORY:
+                if spec["snap"] is None or self.cur_tick - spec["snap"] >= RESEND_AFTER:
+                    self.transport.send(addr, SpectatorFrame(good_frame, good_snapshot))
+                    spec["snap"] = self.cur_tick
+                continue
+
+            start = spec["next"]
+            frames = []
+            for frame in range(start, start + SPECTATOR_BATCH):
+                pair = (self.inputs[0].get(frame), self.inputs[1].get(frame))
+                if pair[0] is None or pair[1] is None:
+                    break
+                frames.append(pair)
+            if frames:
+                feed = SpectatorFeed(
+                    start,
+                    tuple(pair[0] for pair in frames),
+                    tuple(pair[1] for pair in frames),
+                )
+                self.transport.send(addr, feed)
+
     def _pid_of(self, addr):
         for pid, player_addr in self.players.items():
             if player_addr == addr:
@@ -122,7 +192,7 @@ class RefereeNode:
         if pid is None:
             free = [p for p in PLAYERS if p not in self.players]
             if not free:
-                return  # the match is full
+                return
             pid = free[0]
             self.players[pid] = src
             self.events.append((self.cur_tick, "joined", pid, src))
@@ -326,9 +396,10 @@ class RefereeNode:
 
     def _prune(self):
         last_good_frame = self.last_good[0]
+        oldest_input = last_good_frame - SPECTATOR_HISTORY
 
         for player_inputs in self.inputs.values():
-            for frame in [frame for frame in player_inputs if frame < last_good_frame]:
+            for frame in [frame for frame in player_inputs if frame < oldest_input]:
                 del player_inputs[frame]
         for frame in [frame for frame in self.own if frame < last_good_frame]:
             del self.own[frame]
