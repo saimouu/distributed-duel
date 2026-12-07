@@ -61,6 +61,7 @@ class RefereeNode:
         self.mode = "WAITING"
         self.started_players = set()
 
+        # addr -> {"heard": tick, "next": next frame it needs, "need_snap": bool, "snap": tick or None}
         self.spectators = {}
 
     @property
@@ -159,6 +160,7 @@ class RefereeNode:
 
             self.transport.send(addr, Heartbeat(REFEREE_SENDER, self.state.frame))
 
+            # New, or too far behind for the inputs we still keep: start from a checkpoint.
             if spec["need_snap"] or spec["next"] < good_frame - SPECTATOR_HISTORY:
                 if spec["snap"] is None or self.cur_tick - spec["snap"] >= RESEND_AFTER:
                     self.transport.send(addr, SpectatorFrame(good_frame, good_snapshot))
@@ -192,7 +194,7 @@ class RefereeNode:
         if pid is None:
             free = [p for p in PLAYERS if p not in self.players]
             if not free:
-                return
+                return  # the match is full
             pid = free[0]
             self.players[pid] = src
             self.events.append((self.cur_tick, "joined", pid, src))
@@ -233,7 +235,7 @@ class RefereeNode:
         if not self._mark_seen(msg.sender):
             return
         frame = msg.frame
-        if frame <= self.last_good[0]:  # out of date
+        if frame <= self.last_good[0]:
             if frame in self.verdicts:
                 self._send(msg.sender, Verdict(frame, self.verdicts[frame]))
             return

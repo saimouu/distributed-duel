@@ -207,7 +207,7 @@ _register(StateSnapshot, 6, _enc_snapshot, _dec_snapshot)
 
 
 def _dec_spectator_frame(b):
-    snap = _dec_snapshot(b)  # same wire format as StateSnapshot
+    snap = _dec_snapshot(b)
     return SpectatorFrame(snap.frame, snap.state)
 
 
