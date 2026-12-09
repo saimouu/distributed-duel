@@ -76,10 +76,19 @@ def describe(event):
         return "repair complete (%s, frame %d)" % (repair_kind, frame)
 
     if kind == "silent":
-        return "player(s) %s silent" % ", ".join(map(str, details[0]))
+        return "player(s) %s silent; match paused, waiting for them to rejoin" % (
+            ", ".join(map(str, details[0]))
+        )
+
+    if kind == "rejoined":
+        pid, addr = details
+        return "player %d is back from %s:%d; resyncing" % (pid, *addr)
+
+    if kind == "resumed":
+        return "player %d resynced; match resumed" % details[0]
 
     if kind == "stopped":
-        return "player(s) %s timed out; match stopped" % ", ".join(
+        return "player(s) %s did not come back; match stopped" % ", ".join(
             map(str, details[0])
         )
 

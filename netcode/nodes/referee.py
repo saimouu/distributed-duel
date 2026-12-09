@@ -14,7 +14,8 @@ from ..net.config import (
     SPECTATOR_BATCH,
     SPECTATOR_HISTORY,
     SPECTATOR_SENDER,
-    STOP_TIMEOUT,
+    STOP_OPPONENT_LEFT,
+    STOP_PAUSE,
 )
 from ..net.messages import (
     Checksum,
@@ -54,7 +55,8 @@ class RefereeNode:
         self.repair = None  # repair in progress
 
         self.last_seen = {p: 0 for p in PLAYERS}
-        self.silent_since = None
+        self.silent_since = None  # tick when a player went silent (match paused)
+        self.rejoin = None  # a returning player being brought back up to date
         self.stopped = False
         self.events = []
 
@@ -96,6 +98,7 @@ class RefereeNode:
         self._advance()
         self._vote()
         self._service_repair()
+        self._service_rejoin()
         self._send_heartbeats()
         self._send_spectators()
 
@@ -189,6 +192,10 @@ class RefereeNode:
         return None
 
     def _handle_join(self, src):
+        if self.mode == "RUNNING":
+            self._handle_rejoin(src)
+            return
+
         pid = self._pid_of(src)
 
         if pid is None:
@@ -203,6 +210,83 @@ class RefereeNode:
 
         if len(self.players) == len(PLAYERS):
             self._send(pid, Peer(pid, *self.players[1 - pid]))
+
+    def _is_silent(self, pid):
+        return self.cur_tick - self.last_seen[pid] > HEARTBEAT_TIMEOUT
+
+    def _handle_rejoin(self, src):
+        pid = self._pid_of(src)
+
+        if self.rejoin is not None:
+            if pid == self.rejoin["pid"]:
+                self._send_peers(pid)
+            return
+
+        if pid is None:
+            candidates = [
+                p
+                for p in PLAYERS
+                if self._is_silent(p) and self.players[p][0] == src[0]
+            ]
+            if not candidates:
+                return
+            pid = candidates[0]
+            self.players[pid] = src
+        elif not self._is_silent(pid):
+            return
+
+        self.last_heard[pid] = self.cur_tick
+        snapshot = self.state.snapshot()
+        frame = snapshot[0]
+
+        for player_inputs in self.inputs.values():
+            for f in [f for f in player_inputs if f >= frame + INPUT_DELAY]:
+                del player_inputs[f]
+        self.pending.clear()
+        self.repair = None
+
+        self.last_good = (frame, snapshot)
+        self.verdicts[frame] = 0
+        self._prune()
+
+        self.rejoin = {
+            "pid": pid,
+            "frame": frame,
+            "snap": snapshot,
+            "started": self.cur_tick,
+            "waiting": set(PLAYERS),
+            "sent": {p: self.cur_tick for p in PLAYERS},
+        }
+        self.events.append((self.cur_tick, "rejoined", pid, src))
+
+        self._send_peers(pid)
+        for p in PLAYERS:
+            self._send(p, StateSnapshot(frame, snapshot))
+
+    def _send_peers(self, pid):
+        self._send(pid, Peer(pid, *self.players[1 - pid]))
+        self._send(1 - pid, Peer(1 - pid, *self.players[pid]))
+
+    def _service_rejoin(self):
+        rejoin = self.rejoin
+        if rejoin is None:
+            return
+
+        if self.cur_tick - rejoin["started"] > HEARTBEAT_TIMEOUT:
+            self.rejoin = None
+            return
+
+        for p in rejoin["waiting"]:
+            if self.cur_tick - rejoin["sent"][p] >= RESEND_AFTER:
+                self._send(p, StateSnapshot(rejoin["frame"], rejoin["snap"]))
+                rejoin["sent"][p] = self.cur_tick
+
+    def _finish_rejoin(self):
+        pid = self.rejoin["pid"]
+        self.rejoin = None
+        self.pending.clear()
+        self.started_players.clear()
+        self.events.append((self.cur_tick, "resumed", pid))
 
     def _drop_missing(self):
         for pid in list(self.players):
@@ -238,6 +322,8 @@ class RefereeNode:
         if frame <= self.last_good[0]:
             if frame in self.verdicts:
                 self._send(msg.sender, Verdict(frame, self.verdicts[frame]))
+            else:
+                self._send(msg.sender, Verdict(self.last_good[0], 0))
             return
         self.pending.setdefault(frame, {})[msg.sender] = msg.value
 
@@ -267,6 +353,15 @@ class RefereeNode:
         self._finish_repair()
 
     def _handle_ack(self, msg):
+        rejoin = self.rejoin
+        if rejoin is not None:
+            if msg.frame == rejoin["frame"] and msg.sender in rejoin["waiting"]:
+                self._mark_seen(msg.sender)
+                rejoin["waiting"].discard(msg.sender)
+                if not rejoin["waiting"]:
+                    self._finish_rejoin()
+            return
+
         repair = self.repair
         if repair is None or repair["kind"] == "pull" or msg.frame != repair["frame"]:
             return
@@ -494,32 +589,29 @@ class RefereeNode:
             self.transport.send(addr, msg)
 
     def _watchdog(self):
-        silent = [
-            player
-            for player in PLAYERS
-            if self.cur_tick - self.last_seen[player] > HEARTBEAT_TIMEOUT
-        ]
+        silent = [pid for pid in PLAYERS if self._is_silent(pid)]
         if not silent:
             self.silent_since = None
             return
 
-        for pid in PLAYERS:
-            if pid not in silent:
-                self._send(pid, Stop(STOP_TIMEOUT))
+        if self.silent_since is None:
+            self.silent_since = self.cur_tick
+            self.events.append((self.cur_tick, "silent", tuple(silent)))
 
-        # TODO: check if we can reconnect
-        self.events.append((self.cur_tick, "stopped", tuple(silent)))
-        self.stopped = True
+        waited = self.cur_tick - self.silent_since
 
-        # if self.silent_since is None:
-        #     self.silent_since = self.cur_tick
-        #     self.events.append((self.cur_tick, "silent", tuple(silent)))
-        # elif self.cur_tick - self.silent_since > RECONNECT_WINDOW:
-        #     for p in PLAYERS:
-        #         if p not in silent:
-        #             self._send(p, Stop(STOP_TIMEOUT))
-        #     self.events.append((self.cur_tick, "stopped", tuple(silent)))
-        self.stopped = True
+        if waited > RECONNECT_WINDOW:
+            for pid in PLAYERS:
+                if pid not in silent:
+                    self._send(pid, Stop(STOP_OPPONENT_LEFT))
+            self.events.append((self.cur_tick, "stopped", tuple(silent)))
+            self.stopped = True
+            return
+
+        if waited % RESEND_AFTER == 0:
+            for pid in PLAYERS:
+                if pid not in silent:
+                    self._send(pid, Stop(STOP_PAUSE))
 
     def _send_heartbeats(self):
         heartbeat = Heartbeat(REFEREE_SENDER, self.state.frame)

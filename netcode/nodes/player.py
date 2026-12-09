@@ -9,6 +9,7 @@ from ..net.config import (
     MAX_REPORTS,
     REDUNDANCY,
     REFEREE_SENDER,
+    STOP_PAUSE,
 )
 from ..net.messages import (
     Checksum,
@@ -34,6 +35,7 @@ class PlayerNode:
         self.opponent_reached = False  # have we heard from the opponent directly?
         self.state = state if state is not None else GameState()
         self.stopped = False
+        self.stop_reason = None  # Stop.reason the referee gave, if any
 
         self.local = {}  # frame -> my input bits
         self.remote = {}  # frame -> opponent's input bits
@@ -50,6 +52,8 @@ class PlayerNode:
         self.tick_count = 0
         self.last_referee_heartbeat = 0
 
+        # WAITING -> RUNNING <-> PAUSED, or STOPPED.
+        # PAUSED: the opponent is gone, the referee sends Start when it is back.
         self.mode = "WAITING"
 
         self.rollback_snaps = {}
@@ -67,7 +71,7 @@ class PlayerNode:
 
         self._send_presence()
 
-        if self.mode != "RUNNING":
+        if self.mode == "WAITING":
             return
 
         if (
@@ -76,6 +80,9 @@ class PlayerNode:
         ):
             self.mode = "STOPPED"
             self.stopped = True
+            return
+
+        if self.mode == "PAUSED":
             return
 
         self._sample(local_input)
@@ -91,7 +98,7 @@ class PlayerNode:
 
         heartbeat = Heartbeat(self.pid, self.state.frame)
 
-        if self.mode == "WAITING":
+        if self.mode in ("WAITING", "PAUSED"):
             self.transport.send(self.opponent, heartbeat)
 
         if self.opponent_reached:
@@ -142,15 +149,16 @@ class PlayerNode:
 
             if isinstance(msg, Peer):
                 address = (msg.host, msg.port)
-                if (
-                    src == self.referee
-                    and self.mode == "WAITING"
-                    and address != self.opponent
-                ):
-                    self.pid = msg.pid
-                    self.opponent = address
-                    self.opponent_reached = False
-                    self.transport.add_peer(address)
+                if src == self.referee and address != self.opponent:
+                    if self.mode == "WAITING":
+                        self.pid = msg.pid
+                        self.opponent = address
+                        self.opponent_reached = False
+                        self.transport.add_peer(address)
+                    elif msg.pid == self.pid:
+                        # The opponent came back from a new address.
+                        self.opponent = address
+                        self.transport.add_peer(address)
             elif isinstance(msg, Input):
                 if msg.sender == self.pid:
                     continue
@@ -181,7 +189,9 @@ class PlayerNode:
                 if msg.sender == REFEREE_SENDER:
                     self.last_referee_heartbeat = self.tick_count
             elif isinstance(msg, Start):
-                if self.mode == "WAITING" and self.opponent_reached:
+                if self.mode == "PAUSED" or (
+                    self.mode == "WAITING" and self.opponent_reached
+                ):
                     self.mode = "RUNNING"
                     self.last_referee_heartbeat = self.tick_count
             elif isinstance(msg, Verdict):
@@ -194,16 +204,24 @@ class PlayerNode:
                 if snapshot is not None:
                     reply = StateSnapshot(msg.frame, snapshot)
                     self.transport.send(self.referee, reply)
-            elif isinstance(msg, StateSnapshot):
+            elif isinstance(msg, StateSnapshot) and self.pid is not None:
                 # Install referee provided state unless it's outdated
                 if msg.frame >= self.verified:
-                    self._resync(msg.frame, msg.state)
+                    rejoining = self.mode != "RUNNING"
+                    if rejoining:
+                        self._rewind_inputs(msg.frame)
+                    self._resync(msg.frame, msg.state, replay=not rejoining)
                 # Ack so the referee can finish repair
                 ack = StateAck(self.pid, msg.frame)
                 self.transport.send(self.referee, ack)
             elif isinstance(msg, Stop):
-                self.mode = "STOPPED"
-                self.stopped = True
+                if msg.reason == STOP_PAUSE:
+                    if self.mode == "RUNNING":
+                        self.mode = "PAUSED"
+                else:
+                    self.stop_reason = msg.reason
+                    self.mode = "STOPPED"
+                    self.stopped = True
 
     def _advance(self):
         frame = self.state.frame
@@ -233,7 +251,7 @@ class PlayerNode:
             self.snaps[checkpoint_frame] = snapshot
             self.sums[checkpoint_frame] = checksum_snapshot(snapshot)
 
-    def _resync(self, frame, snapshot):
+    def _resync(self, frame, snapshot, replay=True):
         old_head_frame = self.state.frame
         self.state.restore(snapshot)
 
@@ -251,12 +269,20 @@ class PlayerNode:
             self.snaps[frame] = snapshot
             self.sums[frame] = checksum_snapshot(snapshot)
 
-        while self.state.frame < old_head_frame:
+        while replay and self.state.frame < old_head_frame:
             if self.state.frame not in self.local:
                 break
             self._advance()
 
         self._prune()
+
+    def _rewind_inputs(self, frame):
+        for f in [f for f in self.local if f >= frame + INPUT_DELAY]:
+            del self.local[f]
+        for f in [f for f in self.remote if f >= frame]:
+            del self.remote[f]
+        for f in range(frame, frame + INPUT_DELAY):
+            self.local.setdefault(f, 0)
 
     def _predict_remote(self, frame):
         # Continue the opponent's most recent input

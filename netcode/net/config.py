@@ -4,7 +4,7 @@ CHECKSUM_INTERVAL = 30
 HISTORY = 4 * CHECKSUM_INTERVAL
 MAX_REPORTS = 4
 HEARTBEAT_TIMEOUT = 60
-RECONNECT_WINDOW = 300
+RECONNECT_WINDOW = 60 * 15
 RESEND_AFTER = 20
 
 # TODO: CHECK
@@ -15,9 +15,10 @@ ALL_WRONG = 0b111
 # Reserved Heartbeat.sender value for referee to player heartbeats
 REFEREE_SENDER = 255
 
-# TODO: CHECK
 # Stop.reason
 STOP_TIMEOUT = 1
+STOP_PAUSE = 2  # the opponent disconnected: freeze, the referee will send Start to resume
+STOP_OPPONENT_LEFT = 3  # the opponent did not rejoin in time: the match is over, you win
 
 PLAYERS = (0, 1)
 

@@ -13,12 +13,17 @@ For example:
 For testing can be also run on the same machine:
     python -m netcode.referee_main --port 7002
     python -m netcode.player_main --referee 127.0.0.1:7002   (in two terminals)
+
+If a player is closed or loses its connection mid-match, start it again with the
+same command from the same machine: the referee recognises the IP address and
+puts it back into the match (the game is paused while waiting).
 """
 
 import argparse
 import socket
 import time
 
+from .net.config import STOP_OPPONENT_LEFT
 from .net.transport import UdpTransport
 from .nodes.player import PlayerNode
 
@@ -136,9 +141,17 @@ def main():
 
         if node.mode != last_mode:
             if node.mode == "RUNNING":
-                print("referee started the match")
+                if last_mode == "WAITING":
+                    print("referee started the match")
+                else:
+                    print("match resumed")
+            elif node.mode == "PAUSED":
+                print("opponent disconnected; waiting for it to rejoin")
             elif node.mode == "STOPPED":
-                print("match stopped")
+                if node.stop_reason == STOP_OPPONENT_LEFT:
+                    print("opponent did not rejoin; you win")
+                else:
+                    print("match stopped")
             last_mode = node.mode
 
         if advanced and node.state.frame % PRINT_EVERY == 0:
@@ -151,8 +164,13 @@ def main():
                 status = "CONNECTING to opponent"
             else:
                 status = "WAITING for start"
+        elif node.mode == "PAUSED":
+            status = "PAUSED - waiting for opponent to rejoin"
         elif node.mode == "STOPPED":
-            status = "STOPPED"
+            if node.stop_reason == STOP_OPPONENT_LEFT:
+                status = "OPPONENT LEFT - you win"
+            else:
+                status = "STOPPED"
         else:
             stalled = 0 if advanced else getattr(node, "stalled_ticks", 0) + 1
             node.stalled_ticks = stalled
