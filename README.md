@@ -5,6 +5,7 @@
 Developed and tested with Python 3.12.
 
 Initialize environment:
+
 ```
 python3 -m venv .venv
 source .venv/bin/activate
@@ -12,6 +13,7 @@ pip install pygame
 ```
 
 Two run on different machines (in the same local network):
+
 ```
 machine R (e.g. 192.168.1.30):
     python3 -m netcode.referee_main
@@ -20,11 +22,17 @@ machines A and B:
 ```
 
 For testing can be also be run on the same machine using different ports:
+
 ```
 python3 -m netcode.referee_main --port 7002
 python3 -m netcode.player_main --referee 127.0.0.1:7002   (in two terminals)
 ```
 
+Spectators can join the game by connecting to the referee:
+
+```
+python3 -m netcode.spectator_main --referee 127.0.0.1:7002
+```
 
 ## Architecture
 
