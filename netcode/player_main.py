@@ -1,9 +1,6 @@
 """
 Script to run a player node.
 
-Only the referee's address is needed. The referee assigns the player ids in
-join order and tells the players where each other are.
-
 For example:
   machine R (e.g. 192.168.1.30):
       python -m netcode.referee_main
@@ -13,15 +10,10 @@ For example:
 For testing can be also run on the same machine:
     python -m netcode.referee_main --port 7002
     python -m netcode.player_main --referee 127.0.0.1:7002   (in two terminals)
-
-If a player is closed or loses its connection mid-match, start it again with the
-same command from the same machine: the referee recognises the IP address and
-puts it back into the match (the game is paused while waiting).
 """
 
 import argparse
 import socket
-import time
 
 from .net.config import STOP_OPPONENT_LEFT
 from .net.transport import UdpTransport
