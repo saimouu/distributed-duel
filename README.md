@@ -39,7 +39,7 @@ python3 -m netcode.spectator_main --referee 127.0.0.1:7002
 `game/` - game logic\
 `netcode/` - netcode and entrypoints\
 `netcode/nodes/` - player, referee and spectator nodes\
-`netcode/net/` - messages, UDP networking implementation and including configuration parameters
+`netcode/net/` - messages, UDP networking implementation and configuration parameters
 
 
 ## Architecture
